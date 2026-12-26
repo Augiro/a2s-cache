@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/Augiro/a2s-cache/internal/util/packets"
 	"github.com/Augiro/a2s-cache/internal/server/ratelimit"
@@ -70,22 +71,16 @@ func (s *Server) Start(ctx context.Context) error {
 	})
 	group.Go(func() error { return s.serve(pc) })
 
-	// Shut down when context closes
-	select {
-	// Normal shutdown
-	case <-ctx.Done():
-		s.log.Info("shutting down server...")
-		err = pc.Close()
-		if err != nil {
-			s.log.Errorf("received error shutting down server: %v", err)
-		}
-
-		return group.Wait()
-
-	// Something went wrong
-	case <-innerCTX.Done():
-		return group.Wait()
+	// Shut down when the context closes, or when something went wrong. innerCTX covers both cases,
+	// and closing the connection is what makes serve return.
+	<-innerCTX.Done()
+	s.log.Info("shutting down server...")
+	err = pc.Close()
+	if err != nil {
+		s.log.Errorf("received error shutting down server: %v", err)
 	}
+
+	return group.Wait()
 }
 
 func (s *Server) serve(pc net.PacketConn) error {
@@ -98,8 +93,11 @@ func (s *Server) serve(pc net.PacketConn) error {
 	for {
 		n, addr, err = pc.ReadFrom(buf)
 		if err != nil {
-			s.log.Info("unable to read packet on UDP server: %v", err)
-			return err
+			// The connection is closed on shutdown, which is not an error.
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("unable to read packet on UDP server: %w", err)
 		}
 
 		host, _, _ := net.SplitHostPort(addr.String())
