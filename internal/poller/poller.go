@@ -12,6 +12,9 @@ import (
 
 const PollTimeout = 3 * time.Second
 
+// maxPollFailures is how many times in a row a query may fail before its cached response is dropped.
+const maxPollFailures = 3
+
 type Cache interface {
 	SetInfoResponse(resp []byte)
 	SetPlayersResponse(resp []byte)
@@ -22,20 +25,24 @@ type Poller struct {
 	ip    string
 	port  int
 	cache Cache
+
+	// Consecutive failures per query.
+	infoFailures    int
+	playersFailures int
 }
 
 func New(log *zap.SugaredLogger, ip string, port int, cache Cache) *Poller {
 	return &Poller{
-		log, ip, port, cache,
+		log:   log,
+		ip:    ip,
+		port:  port,
+		cache: cache,
 	}
 }
 
 func (p *Poller) Start(ctx context.Context) {
 	// Do one initial poll straight away.
-	err := p.poll()
-	if err != nil {
-		p.log.Errorf("poll failed: %v", err)
-	}
+	p.poll()
 
 	ticker := time.NewTicker(10 * time.Second)
 	p.log.Info("started poller successfully")
@@ -44,43 +51,53 @@ func (p *Poller) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			err = p.poll()
-			if err != nil {
-				p.log.Errorf("poll failed: %v", err)
-			}
+			p.poll()
 		}
 	}
 }
 
-func (p *Poller) poll() error {
+// poll refreshes both cached responses. The queries are independent, so one failing does not affect the other.
+func (p *Poller) poll() {
+	p.refresh("A2S_INFO", packets.A2SInfoReq, false, p.cache.SetInfoResponse, &p.infoFailures)
+	p.refresh("A2S_PLAYER", packets.A2SPlayerReq, true, p.cache.SetPlayersResponse, &p.playersFailures)
+}
+
+// refresh runs a single query and keeps track of its consecutive failures. Once maxPollFailures is reached,
+// the cached response is dropped, so that we stop answering on behalf of a server that no longer does.
+func (p *Poller) refresh(name string, req []byte, initialCH bool, store func([]byte), failures *int) {
+	err := p.execQuery(name, req, initialCH, store)
+	if err == nil {
+		*failures = 0
+		return
+	}
+
+	p.log.Errorf("%s poll failed: %v", name, err)
+
+	*failures++
+	if *failures == maxPollFailures {
+		p.log.Warnf("%s failed %d times in a row, dropping cached response", name, *failures)
+		store(nil)
+	}
+}
+
+// execQuery executes a server query based on the req parameter, and passes the response to the store function.
+// If initiaCH is true, we will append 0xffffffff to req, as is necessary for some queries.
+func (p *Poller) execQuery(name string, req []byte, initialCH bool, store func([]byte)) error {
+	p.log.Debugf("polling %s from server...", name)
+
 	udpAddr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", p.ip, p.port))
 	if err != nil {
 		return fmt.Errorf("unable to resolve game server address: %w", err)
 	}
 
+	// A connection per query, so that a late reply to one query can't be read as the answer to another.
 	conn, err := net.DialUDP("udp4", nil, udpAddr)
 	if err != nil {
 		return fmt.Errorf("unable to dial server over UDP: %w", err)
 	}
 	defer conn.Close()
 
-	err = p.execQuery(conn, "A2S_INFO", packets.A2SInfoReq, false, p.cache.SetInfoResponse)
-	if err != nil {
-		return fmt.Errorf("A2S_INFO poll failed: %w", err)
-	}
-	err = p.execQuery(conn, "A2S_PLAYER", packets.A2SPlayerReq, true, p.cache.SetPlayersResponse)
-	if err != nil {
-		return fmt.Errorf("A2S_PLAYER poll failed: %w", err)
-	}
-	return nil
-}
-
-// execQuery executes a server query based on the req parameter, and passes the response to the store function.
-// If initiaCH is true, we will append 0xffffffff to req, as is necessary for some queries.
-func (p *Poller) execQuery(conn *net.UDPConn, name string, req []byte, initialCH bool, store func([]byte)) error {
-	p.log.Debugf("polling %s from server...", name)
-
-	err := conn.SetDeadline(time.Now().Add(PollTimeout))
+	err = conn.SetDeadline(time.Now().Add(PollTimeout))
 	if err != nil {
 		return fmt.Errorf("unable to set deadline: %w", err)
 	}
